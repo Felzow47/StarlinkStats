@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import json
-import re
 import socket
-import subprocess
 import time
 import urllib.request
 from datetime import date
-from typing import List, Optional
+from typing import Optional
 
 from PyQt6.QtCore import QSettings
 
 from starlink_widget.core.config import AppConfig
+from starlink_widget.core.win_net import connection_profile_name, default_gateway
 
 SETTINGS_ORG = "StarlinkWidget"
 SETTINGS_APP = "Widget"
@@ -27,43 +26,8 @@ _ISP_CACHE_AT = 0.0
 _ISP_CACHE_TTL_S = 3600.0
 
 
-def _run(cmd: List[str], timeout: float = 5.0) -> str:
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        return (result.stdout or "") + (result.stderr or "")
-    except (subprocess.TimeoutExpired, OSError):
-        return ""
-
-
-def get_wifi_ssid() -> Optional[str]:
-    output = _run(["netsh", "wlan", "show", "interfaces"])
-    for line in output.splitlines():
-        stripped = line.strip()
-        if stripped.lower().startswith("ssid") and ":" in stripped:
-            parts = stripped.split(":", 1)
-            if len(parts) == 2:
-                name = parts[1].strip()
-                if name and name.lower() != "ssid":
-                    return name
-    return None
-
-
 def get_default_gateway() -> Optional[str]:
-    output = _run(["route", "print", "-4"])
-    for line in output.splitlines():
-        if "0.0.0.0" in line and "On-link" not in line:
-            parts = line.split()
-            if len(parts) >= 3 and parts[0] == "0.0.0.0":
-                gateway = parts[2]
-                if re.match(r"^\d+\.\d+\.\d+\.\d+$", gateway):
-                    return gateway
-    return None
+    return default_gateway()
 
 
 def can_reach_dish(
@@ -172,19 +136,7 @@ def get_isp_name(
 
 def get_connection_profile_name() -> Optional[str]:
     """Nom du profil réseau Windows (Ethernet ou Wi‑Fi)."""
-    output = _run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "(Get-NetConnectionProfile | Where-Object { "
-            "$_.IPv4Connectivity -ne 'NoTraffic' -and "
-            "$_.IPv4Connectivity -ne 'Disconnected' } | "
-            "Select-Object -First 1 -ExpandProperty Name)",
-        ],
-        timeout=4.0,
-    )
-    name = output.strip()
+    name = (connection_profile_name() or "").strip()
     if not name:
         return None
     if name.lower() in (
@@ -203,9 +155,6 @@ def get_off_network_label(*, daily_max: int = ISP_LOOKUP_DAILY_MAX) -> str:
     isp = get_isp_name(daily_max=daily_max)
     if isp:
         return isp
-    ssid = get_wifi_ssid()
-    if ssid:
-        return ssid
     profile = get_connection_profile_name()
     if profile:
         return profile
@@ -223,12 +172,10 @@ def is_on_starlink_lan(config: AppConfig) -> bool:
 
 
 def active_network_signature() -> str:
-    """Empreinte du réseau actif (SSID/profil/passerelle)."""
-    ssid = get_wifi_ssid() or ""
+    """Empreinte du réseau actif (profil/passerelle)."""
     profile = get_connection_profile_name() or ""
     gateway = get_default_gateway() or ""
     parts = [
-        f"wifi:{ssid.lower()}",
         f"profile:{profile.lower()}",
         f"gw:{gateway}",
     ]
