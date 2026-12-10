@@ -74,6 +74,7 @@ from starlink_widget.ui.styles import (
     label_styles,
     status_color,
 )
+from starlink_widget.ui.work_area import available_geometry
 from starlink_widget.workers.poll_worker import PollWorker
 
 SETTINGS_ORG = "StarlinkWidget"
@@ -82,6 +83,7 @@ HISTORY_LEN = 60
 HOVER_SHOW_DELAY_MS = 800
 CORNER_SNAP_RADIUS = 100
 CORNER_INSET = 24
+PLACEMENT_CHECK_MS = 500
 SETTINGS_DIALOG_GAP = 12
 
 
@@ -178,6 +180,10 @@ class MainWindow(QWidget):
         self._show_delay_timer.setSingleShot(True)
         self._show_delay_timer.timeout.connect(self._fade_in_passive)
         self._snap_hint = SnapCornerHint()
+        self._anchor = ""  # coin d'accroche : tl, tr, bl, br ou libre
+        self._placement_timer = QTimer(self)
+        self._placement_timer.setInterval(PLACEMENT_CHECK_MS)
+        self._placement_timer.timeout.connect(self._apply_placement)
         self._float_placeholder: QWidget | None = None
         self._layout_preview: LayoutDragPreview | None = None
         self._pending_drop_target_key: str | None = None
@@ -205,6 +211,9 @@ class MainWindow(QWidget):
         self._setup_flash_timer()
         self._start_worker()
         self._fit_to_content()
+        self._restore_anchor()
+        self._apply_placement()
+        self._placement_timer.start()
         self._hover_timer.start()
         self._apply_interaction_mode()
 
@@ -1015,7 +1024,8 @@ class MainWindow(QWidget):
 
         screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:
-            area = screen.availableGeometry()
+            area = available_geometry(screen)
+            dlg_h = max(dlg_h, dlg.frameGeometry().height())
             if x + dlg_w > area.right():
                 x = widget_geo.left() - gap - dlg_w
             if x < area.left():
@@ -1289,42 +1299,72 @@ class MainWindow(QWidget):
         else:
             screen = QApplication.primaryScreen()
             if screen:
-                geo = screen.availableGeometry()
+                geo = available_geometry(screen)
                 self.move(geo.right() - self.width() - 40, geo.top() + 40)
 
     def _save_geometry(self) -> None:
         settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
         settings.setValue("geometry", self.saveGeometry())
+        settings.setValue("anchor", self._anchor)
 
-    def _corner_snap_pos(self, proposed: QPoint) -> QPoint:
-        candidate = self._find_snap_candidate(proposed)
-        return candidate.widget_pos if candidate else proposed
+    def _restore_anchor(self) -> None:
+        settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+        if settings.contains("anchor"):
+            self._anchor = str(settings.value("anchor"))
+            return
+        # Anciennes préférences : un widget près d'un coin est considéré accroché.
+        candidate = self._find_snap_candidate(self.pos())
+        self._anchor = candidate.corner if candidate else ""
+
+    def _corner_positions(self, work: QRect) -> Dict[str, QPoint]:
+        area = work.adjusted(
+            CORNER_INSET, CORNER_INSET, -CORNER_INSET, -CORNER_INSET
+        )
+        if area.width() < self.width() or area.height() < self.height():
+            return {}
+        x0 = area.x()
+        y0 = area.y()
+        x1 = area.x() + area.width() - self.width()
+        y1 = area.y() + area.height() - self.height()
+        return {
+            "tl": QPoint(x0, y0),
+            "tr": QPoint(x1, y0),
+            "bl": QPoint(x0, y1),
+            "br": QPoint(x1, y1),
+        }
+
+    def _apply_placement(self) -> None:
+        """Garde le widget hors des barres, même si elles apparaissent après lui."""
+        if self._drag_pos is not None or self._float_tile is not None:
+            return
+        screen = (
+            QApplication.screenAt(self.frameGeometry().center())
+            or self.screen()
+            or QApplication.primaryScreen()
+        )
+        if screen is None:
+            return
+        work = available_geometry(screen)
+        target = self._corner_positions(work).get(self._anchor)
+        if target is None:
+            max_x = work.x() + work.width() - self.width()
+            max_y = work.y() + work.height() - self.height()
+            target = QPoint(
+                max(work.x(), min(self.x(), max_x)),
+                max(work.y(), min(self.y(), max_y)),
+            )
+        if target != self.pos():
+            self.move(target)
 
     def _find_snap_candidate(self, proposed: QPoint) -> SnapCandidate | None:
         """Coin d'accrochage le plus proche, tous écrans confondus."""
-        w = self.width()
-        h = self.height()
         snap_d2 = CORNER_SNAP_RADIUS * CORNER_SNAP_RADIUS
         best: SnapCandidate | None = None
         best_d2 = snap_d2 + 1
 
         for screen in QApplication.screens():
-            area = screen.availableGeometry().adjusted(
-                CORNER_INSET, CORNER_INSET, -CORNER_INSET, -CORNER_INSET
-            )
-            if area.width() < w or area.height() < h:
-                continue
-            x0 = area.x()
-            y0 = area.y()
-            x1 = area.x() + area.width() - w
-            y1 = area.y() + area.height() - h
-            options = (
-                ("tl", QPoint(x0, y0)),
-                ("tr", QPoint(x1, y0)),
-                ("bl", QPoint(x0, y1)),
-                ("br", QPoint(x1, y1)),
-            )
-            for corner, widget_pos in options:
+            corners = self._corner_positions(available_geometry(screen))
+            for corner, widget_pos in corners.items():
                 dx = proposed.x() - widget_pos.x()
                 dy = proposed.y() - widget_pos.y()
                 d2 = dx * dx + dy * dy
@@ -1384,8 +1424,12 @@ class MainWindow(QWidget):
             event.ignore()
             return
         if self._drag_pos is not None:
-            self.move(self._corner_snap_pos(self.frameGeometry().topLeft()))
-        self._drag_pos = None
+            candidate = self._find_snap_candidate(self.frameGeometry().topLeft())
+            self._anchor = candidate.corner if candidate else ""
+            if candidate:
+                self.move(candidate.widget_pos)
+            self._drag_pos = None
+            self._apply_placement()
         self._hide_snap_hint()
         self._save_geometry()
 

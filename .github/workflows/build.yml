@@ -1,0 +1,108 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Un build a la fois par branche : deux pushs ne prennent pas le meme numero.
+concurrency:
+  group: build-${{ github.ref }}
+
+jobs:
+  build:
+    name: Installeur Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Installer NSIS
+        run: choco install nsis -y --no-progress
+
+      - name: Calculer la version
+        id: version
+        run: |
+          $semver = '^\d+\.\d+\.\d+$'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME
+          } else {
+            # Relance du meme commit : on garde son numero.
+            $version = git tag --points-at HEAD | Where-Object { $_ -match $semver } | Select-Object -First 1
+            if (-not $version) {
+              $last = [version](git tag | Where-Object { $_ -match $semver } |
+                Sort-Object { [version]$_ } | Select-Object -Last 1)
+              $version = "$($last.Major).$($last.Minor).$($last.Build + 1)"
+            }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          $nsi = "installer\starlink_widget.nsi"
+          (Get-Content $nsi) -replace '^!define APP_VERSION .*', "!define APP_VERSION `"$version`"" |
+            Set-Content $nsi
+
+      - name: Compiler
+        run: .\scripts\build_installer.ps1
+
+      - name: Verifier les imports
+        run: .\.venv\Scripts\python.exe -c "import starlink_widget.app"
+
+      - name: Preparer les fichiers de la release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # La version portable a besoin de l'icone et de config.json a cote de l'exe.
+          $app = "dist\StarlinkWidget"
+          New-Item -ItemType Directory -Force "$app\assets", out | Out-Null
+          Copy-Item assets\starlink_widget.ico "$app\assets\"
+          Copy-Item config.json.example "$app\config.json"
+          Copy-Item dist\installer\StarlinkWidget-Setup.exe "out\StarlinkWidget-Setup-$env:VERSION.exe"
+          Compress-Archive -Path $app -DestinationPath "out\StarlinkWidget-$env:VERSION-portable.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: StarlinkWidget
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    name: Publier la release
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: StarlinkWidget
+          path: dist
+
+      - name: Publier les fichiers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "Starlink Widget $TAG" \
+              --notes "Starlink Widget $TAG, build of ${GITHUB_SHA::7}.
+
+          - **StarlinkWidget-Setup-$TAG.exe**: installeur Windows (sans droits administrateur).
+          - **StarlinkWidget-$TAG-portable.zip**: version portable, extraire puis lancer StarlinkWidget.exe."
+          fi

@@ -8,6 +8,7 @@ import traceback
 
 from PyQt6.QtWidgets import QApplication
 
+from starlink_widget.core import single_instance
 from starlink_widget.core.config import load_config
 from starlink_widget.debug_log import debug_exception, debug_log
 from starlink_widget.ui.boot_screen import BootScreen
@@ -34,6 +35,9 @@ def main() -> int:
     autostart_launch = AUTOSTART_FLAG in sys.argv[1:]
     if autostart_launch:
         time.sleep(AUTOSTART_DELAY_SECONDS)
+    # Apres le delai : un lancement manuel pendant l'attente reste prioritaire.
+    if not single_instance.acquire():
+        return 0
     qt_argv = [sys.argv[0], *[arg for arg in sys.argv[1:] if arg != AUTOSTART_FLAG]]
     app = QApplication(qt_argv)
     app.setQuitOnLastWindowClosed(False)
